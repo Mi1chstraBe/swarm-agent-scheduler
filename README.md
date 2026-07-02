@@ -1,30 +1,202 @@
-![Swarm Logo](assets/logo.png)
+# AgentScheduler-Swarm
 
-# Swarm (experimental, educational)
+基于 OpenAI Swarm 扩展的 Agent 工具调用可靠性调度框架，用于解决多 agent / 多请求场景下共享外部 API 时缺少统一调度、容错恢复和可观测性的问题。
+
+## 解决的问题
+
+原始 Swarm 的工具调用执行模型偏顺序化，适合教学和轻量编排，但在多个 agent 或多个请求共享同一外部资源时，缺少生产系统里常见的可靠性控制：
+
+- 优先级控制：高优先级任务无法优先获得执行机会
+- 并发限制：多个 agent 同时调用同一外部 API 时缺少资源保护
+- 超时截断：外部 API 卡住时无法及时失败
+- 失败恢复：工具失败后缺少统一 retry / fallback 路径
+- 可观测性：缺少 tool-level trace 和 metrics，难以量化成功率、重试次数、fallback 效果和排队等待时间
+
+## 新增能力
+
+- `ToolScheduler`：将工具调用抽象为可调度任务，并统一处理执行、排队、重试、降级和指标采集
+- `ToolExecutionPolicy`：支持 per-tool 配置 `priority`、`timeout_s`、`max_retries`、`backoff_s`、`fallback_tool`、`concurrency_key`、`concurrency_limit` 和 `aging_rate`
+- `aging_rate`：缓解低优先级任务在持续高优先级流量下的 starvation，使等待时间越长的任务 effective priority 越高
+- `ToolExecutionTrace` / `ToolExecutionMetrics`：统计成功数、失败数、超时数、重试次数、fallback 次数、平均延迟、平均排队等待时间和最大排队等待时间
+- opt-in 集成：不传 `tool_policies` 时保留原始 Swarm 行为，已有代码可以无感运行
+
+## 使用方式
+
+原始 Swarm 用法完全不受影响：
+
+```python
+from swarm import Swarm, Agent
+
+client = Swarm()
+response = client.run(agent=agent, messages=messages)
+```
+
+开启调度策略后，可以为不同工具配置优先级、超时、重试、fallback 和共享资源并发限制：
+
+```python
+from swarm import Swarm, Agent, ToolExecutionPolicy
+
+client = Swarm()
+
+response = client.run(
+    agent=agent,
+    messages=messages,
+    tool_policies={
+        "search_flights": ToolExecutionPolicy(
+            priority=10,
+            timeout_s=2.0,
+            max_retries=2,
+            backoff_s=0.1,
+            fallback_tool="search_flights_cache",
+            concurrency_key="flight_api",
+            concurrency_limit=2,
+            aging_rate=0.0,
+        )
+    },
+)
+
+print(response.tool_traces)
+print(response.metrics)
+```
+
+也可以显式复用同一个 `ToolScheduler`，让多次调用或多个线程竞争同一组资源限制：
+
+```python
+from swarm import ToolScheduler, ToolExecutionPolicy
+
+scheduler = ToolScheduler(
+    tool_policies={
+        "shared_weather_api": ToolExecutionPolicy(
+            priority=5,
+            concurrency_key="weather_api",
+            concurrency_limit=2,
+            timeout_s=1.0,
+        )
+    }
+)
+
+response = client.run(
+    agent=agent,
+    messages=messages,
+    scheduler=scheduler,
+)
+```
+
+## 失败恢复机制
+
+工具调用失败时，调度器会把异常、超时、重试和 fallback 都记录到 trace 中，而不是让单个工具异常直接中断整轮任务。
+
+- timeout：超过 `timeout_s` 后标记为 `timeout`，避免外部 API 长时间卡住 agent 响应链路
+- retry：对瞬时失败按 `max_retries` 重试，可配置 `backoff_s` 控制重试间隔
+- fallback：主工具失败或超时后，可通过 `fallback_tool` 切换到缓存工具、降级工具或备用 API
+- trace：每次调用记录 `status`、`root_status`、`retry_count`、`fallback_used`、`latency_ms`、`queue_wait_ms` 和错误信息
+- metrics：聚合成功率、失败率、超时次数、fallback 次数和等待时间，便于后续接入评测或监控
+
+这个机制的目标不是掩盖失败，而是把失败变成可恢复、可观测、可量化的工程事件。
+
+## 设计决策
+
+### 非抢占式调度
+
+外部 API 调用一旦发出，通常无法安全中断。取消一个进行中的网络请求可能已经浪费了网络开销，更麻烦的是可能产生部分副作用，例如库存扣减、订单提交、支付请求等状态变更。因此，已占用资源槽的低优先级任务不会被高优先级任务强行抢占。
+
+高优先级任务的作用点是排队阶段：当资源槽释放后，等待队列中的高优先级任务会优先获得执行机会。这是有意的工程权衡，而不是未完成的功能。
+
+### Starvation 与 aging
+
+如果高优先级任务持续涌入，低优先级任务可能长期排不上。为缓解 starvation，`ToolExecutionPolicy` 支持 `aging_rate`：
+
+```text
+effective_priority = priority + aging_rate * waited_seconds
+```
+
+等待越久的任务 effective priority 越高，最终可以超过新来的高优先级任务并获得执行机会。
+
+### 线程安全
+
+- `_limiters_lock`：短粒度全局锁，仅保护 `concurrency_key -> limiter` 的创建和查找
+- 每个 limiter 内部使用独立 `threading.Condition`，保护 active 计数和 waiting 队列
+- 不同 `concurrency_key` 之间不共用锁，无关外部资源互不阻塞
+- 工具函数在锁外执行，避免长时间持锁拖慢其他请求
+
+### 为什么使用 threading 而不是 asyncio
+
+Swarm 的 `run()` 路径和用户工具函数都是同步模型。这里选择 `threading` 是为了保持与宿主框架执行模型一致，避免引入混合 async/sync 并发模型，让已有同步工具函数无需改造即可接入调度层。
+
+### 向后兼容
+
+调度能力以 opt-in 方式接入：
+
+- 不传 `tool_policies` / `scheduler` 时，行为与原始 Swarm 保持一致
+- 只给部分工具配置 policy 时，未配置工具使用默认策略
+- 原始 `client.run()`、agent handoff、context variables、streaming 等能力继续保留
+
+## Benchmark 结果
+
+### 优先级调度效果
+
+5 次重复实验，每次 81 个请求，`concurrency_limit=2`，高/中/低优先级 27/27/27 均衡分布。
+
+| Priority | avg_wait_ms | std_ms |
+|----------|-------------|--------|
+| 10       | 224         | 5.7    |
+| 5        | 679         | 36.9   |
+| 1        | 1114        | 69.6   |
+
+高优先级任务平均等待时间比低优先级低约 80%。这说明优先级不是只在同一次 LLM 响应内排序 tool calls，而是在共享 `concurrency_key` 的资源竞争场景中真正影响排队顺序。
+
+### Aging 效果
+
+持续高优先级流量压制场景下，对比 `aging_rate=0` 和 `aging_rate=250`：
+
+| aging_rate | high_before_low | low_wait_ms |
+|------------|-----------------|-------------|
+| 0          | 12              | 653         |
+| 250        | 0               | 280         |
+
+开启 aging 后，低优先级任务等待时间降低 57.1%，并且不再被持续高优先级流量完全压住。
+
+## 运行与测试
+
+运行可靠工具调用示例：
+
+```bash
+python examples/reliable_tools/run.py
+```
+
+运行优先级调度 benchmark：
+
+```bash
+python examples/reliable_tools/benchmark.py
+```
+
+运行 aging benchmark：
+
+```bash
+python examples/reliable_tools/aging_benchmark.py
+```
+
+运行测试：
+
+```bash
+pytest tests/ -q
+# 14 passed
+```
+
+## 与 OpenAI Agents SDK 的关系
 
 > [!IMPORTANT]
 > Swarm is now replaced by the [OpenAI Agents SDK](https://github.com/openai/openai-agents-python), which is a production-ready evolution of Swarm. The Agents SDK features key improvements and will be actively maintained by the OpenAI team.
 >
 > We recommend migrating to the Agents SDK for all production use cases.
 
+OpenAI 已将 Swarm 标注为实验性/教育性框架，并推荐生产场景迁移至 Agents SDK。本项目仍选择 Swarm，是因为它代码量小、执行链路清晰，适合在工具调用执行层上验证调度、容错和可观测性设计。
 
-## My Contribution
+因此，本项目目标不是宣称 Swarm 适合生产部署，而是用一个轻量、可读的 agent 框架展示：如何把分布式系统里的优先级调度、并发限制、超时、重试、降级和 metrics 思路迁移到 agent tool-calling 场景。
 
-This fork adds an agent tool scheduling and reliability layer on top of OpenAI Swarm:
+## Original Swarm Documentation
 
-- Implemented non-preemptive priority scheduling, per-resource concurrency limits, timeout control, retry, fallback recovery, execution traces, and metrics for tool calls.
-- Added benchmark examples under `examples/reliable_tools/` to validate priority scheduling, failure recovery, and aging-based starvation mitigation.
-- In a `concurrency_limit=2` benchmark, high-priority tasks averaged `224ms` queue wait versus `1114ms` for low-priority tasks, reducing wait time by roughly `80%` with 5-run std `<70ms`.
-
-Run the focused examples:
-
-```bash
-python examples/reliable_tools/run.py
-python examples/reliable_tools/benchmark.py
-python examples/reliable_tools/aging_benchmark.py
-```
-
-Design note: scheduling is intentionally non-preemptive because external API calls cannot usually be cancelled safely once issued; priority controls which queued call enters the next available execution slot.
+以下内容为原始 OpenAI Swarm 文档，保留用于理解 Swarm 的基础 agent / handoff / function calling 设计。
 
 ## Install
 
@@ -365,12 +537,3 @@ from swarm.repl import run_demo_loop
 ...
 run_demo_loop(agent, stream=True)
 ```
-
-# Core Contributors
-
-- Ilan Bigio - [ibigio](https://github.com/ibigio)
-- James Hills - [jhills20](https://github.com/jhills20)
-- Shyamal Anadkat - [shyamal-anadkat](https://github.com/shyamal-anadkat)
-- Charu Jaiswal - [charuj](https://github.com/charuj)
-- Colin Jarvis - [colin-openai](https://github.com/colin-openai)
-- Katia Gil Guzman - [katia-openai](https://github.com/katia-openai)
